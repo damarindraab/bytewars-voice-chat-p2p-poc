@@ -1,0 +1,488 @@
+diff --git a/Source/AccelByteNetworkUtilities/Private/AccelByteNetworkUtilities.cpp b/Source/AccelByteNetworkUtilities/Private/AccelByteNetworkUtilities.cpp
+index 0e27cbd..d4f14dc 100644
+--- a/Source/AccelByteNetworkUtilities/Private/AccelByteNetworkUtilities.cpp
++++ b/Source/AccelByteNetworkUtilities/Private/AccelByteNetworkUtilities.cpp
+@@ -5,4 +5,6 @@
+ #include "AccelByteNetworkUtilities.h"
+ #include "Modules/ModuleManager.h"
++#include "Misc/CommandLine.h"
++#include "Misc/Parse.h"
+ #include "AccelByteNetworkUtilitiesLog.h"
+ #include "SocketSubsystemModule.h"
+@@ -70,4 +72,24 @@ FAccelByteNetworkUtilitiesModule& FAccelByteNetworkUtilitiesModule::Get()
+ }
+ 
++bool FAccelByteNetworkUtilitiesModule::IsDirectP2PLabEnabled()
++{
++	return IsP2PVoiceLabEnabled() && !IsRelayP2PVoiceLabRequested();
++}
++
++bool FAccelByteNetworkUtilitiesModule::IsP2PVoiceLabEnabled()
++{
++#if defined(LIBJUICE) && (PLATFORM_WINDOWS || PLATFORM_LINUX) && !UE_BUILD_SHIPPING && !UE_SERVER
++	static const bool bEnabled = FParse::Param(FCommandLine::Get(), TEXT("P2PVoiceLab"));
++	return bEnabled;
++#else
++	return false;
++#endif
++}
++
++bool FAccelByteNetworkUtilitiesModule::IsRelayP2PVoiceLabRequested()
++{
++	return IsP2PVoiceLabEnabled() && FParse::Param(FCommandLine::Get(), TEXT("P2PVoiceRelayLab"));
++}
++
+ void FAccelByteNetworkUtilitiesModule::Setup(AccelByte::FApiClientPtr InApiClientPtr)
+ {
+diff --git a/Source/AccelByteNetworkUtilities/Private/Networking/AccelByteJuice.cpp b/Source/AccelByteNetworkUtilities/Private/Networking/AccelByteJuice.cpp
+index 9fa8391..492a5d4 100644
+--- a/Source/AccelByteNetworkUtilities/Private/Networking/AccelByteJuice.cpp
++++ b/Source/AccelByteNetworkUtilities/Private/Networking/AccelByteJuice.cpp
+@@ -20,4 +20,8 @@
+ #include "Core/AccelByteDefines.h"
+ #include "AccelByteSignalingConstants.h"
++
++#if WITH_DEV_AUTOMATION_TESTS
++#include "Misc/AutomationTest.h"
++#endif
+ #include "AccelByteNetworkUtilities.h"
+ 
+@@ -40,4 +44,44 @@ static void LogCallback(juice_log_level_t level, const char *message)
+ }
+ 
++namespace
++{
++	FString GetIceCandidateType(const FString& Candidate)
++	{
++		TArray<FString> Fields;
++		Candidate.ParseIntoArrayWS(Fields);
++		if (Fields.Num() >= 8
++			&& (Fields[0].StartsWith(TEXT("candidate:")) || Fields[0].StartsWith(TEXT("a=candidate:")))
++			&& Fields[2].Equals(TEXT("udp"), ESearchCase::IgnoreCase)
++			&& Fields[6].Equals(TEXT("typ"), ESearchCase::IgnoreCase))
++		{
++			return Fields[7].ToLower();
++		}
++		return {};
++	}
++
++	bool IsDirectIceCandidate(const FString& Candidate)
++	{
++		const FString Type = GetIceCandidateType(Candidate);
++		return Type == TEXT("host") || Type == TEXT("srflx") || Type == TEXT("prflx");
++	}
++
++	bool IsRelayIceCandidate(const FString& Candidate)
++	{
++		return GetIceCandidateType(Candidate) == TEXT("relay");
++	}
++
++	FString FilterLabIceCandidates(const FString& Description, bool bRequireRelay)
++	{
++		TArray<FString> Lines;
++		Description.ParseIntoArrayLines(Lines, false);
++		Lines.RemoveAll([bRequireRelay](const FString& Line)
++		{
++			return Line.TrimStart().StartsWith(TEXT("a=candidate:"))
++				&& !(bRequireRelay ? IsRelayIceCandidate(Line) : IsDirectIceCandidate(Line));
++		});
++		return FString::Join(Lines, TEXT("\r\n"));
++	}
++}
++
+ AccelByteJuice::AccelByteJuice(const FString& PeerId): AccelByteICEBase(PeerId)
+ {
+@@ -45,9 +89,12 @@ AccelByteJuice::AccelByteJuice(const FString& PeerId): AccelByteICEBase(PeerId)
+ 
+ 	FString ParamValue;
+-	if(FParse::Value(FCommandLine::Get(), TEXT("iceforcerelay"), ParamValue))
++	if (FAccelByteNetworkUtilitiesModule::IsRelayP2PVoiceLabRequested()
++		|| (!FAccelByteNetworkUtilitiesModule::IsDirectP2PLabEnabled()
++			&& FParse::Value(FCommandLine::Get(), TEXT("iceforcerelay"), ParamValue)))
+ 	{
+ 		bIsForceIceUsingRelay = true;
+ 	}
+-	if(FParse::Value(FCommandLine::Get(), TEXT("juiceverbose"), ParamValue))
++	if (!FAccelByteNetworkUtilitiesModule::IsP2PVoiceLabEnabled()
++		&& FParse::Value(FCommandLine::Get(), TEXT("juiceverbose"), ParamValue))
+ 	{
+ 		juice_set_log_level(JUICE_LOG_LEVEL_VERBOSE);
+@@ -161,4 +208,7 @@ void AccelByteJuice::ClosePeerConnection()
+ 		juice_agent_t* ToDestroy = JuiceAgent;
+ 		JuiceAgent = nullptr;
++#if PLATFORM_LINUX
++		++JuiceAgentGeneration;
++#endif
+ 		juice_destroy(ToDestroy);		
+ 	}
+@@ -184,26 +234,28 @@ void AccelByteJuice::CreatePeerConnection(const FString& Host, const FString &Us
+ 	}
+ 	
+-	UE_LOG_ABNET(Log, TEXT("Create peer connection to : %s"), *Host);
+-	juice_turn_server TurnServerConfig[1];
+-
+-	/*
+-	 * Host, Username, and password are temporary and don't know when it get destroyed
+-	 * So save it on its own char storage helper, because not sure when libjuice need it
+-	 */
+-	SafeStringCopyConfigHelperMember(ConfigHelper.Host, Host);
+-	SafeStringCopyConfigHelperMember(ConfigHelper.Username, Username);
+-	SafeStringCopyConfigHelperMember(ConfigHelper.Password, Password);
+-	
+-	TurnServerConfig[0].host = ConfigHelper.Host;
+-	TurnServerConfig[0].port = port;
+-	TurnServerConfig[0].username = ConfigHelper.Username;
+-	TurnServerConfig[0].password = ConfigHelper.Password;
++	juice_turn_server TurnServerConfig{};
+ 	memset(&JuiceConfig, 0, sizeof(JuiceConfig));
+ 	SetupCallback();
+ 	JuiceConfig.concurrency_mode = JUICE_CONCURRENCY_MODE_THREAD;
+-	JuiceConfig.turn_servers = TurnServerConfig;
+-	JuiceConfig.turn_servers_count = 1;
++	if (FAccelByteNetworkUtilitiesModule::IsDirectP2PLabEnabled())
++	{
++		UE_LOG_ABNET(Log, TEXT("P2P voice lab: creating an ICE agent without TURN"));
++	}
++	else
++	{
++		UE_LOG_ABNET(Log, TEXT("Create peer connection to : %s"), *Host);
++		// Keep the strings alive for the libjuice configuration.
++		SafeStringCopyConfigHelperMember(ConfigHelper.Host, Host);
++		SafeStringCopyConfigHelperMember(ConfigHelper.Username, Username);
++		SafeStringCopyConfigHelperMember(ConfigHelper.Password, Password);
++		TurnServerConfig.host = ConfigHelper.Host;
++		TurnServerConfig.port = port;
++		TurnServerConfig.username = ConfigHelper.Username;
++		TurnServerConfig.password = ConfigHelper.Password;
++		JuiceConfig.turn_servers = &TurnServerConfig;
++		JuiceConfig.turn_servers_count = 1;
++	}
+ 	JuiceConfig.user_ptr = this;
+-	JuiceConfig.latency_based_selection = bUseLatencyBasedSelection;
++	JuiceConfig.latency_based_selection = !FAccelByteNetworkUtilitiesModule::IsP2PVoiceLabEnabled() && bUseLatencyBasedSelection;
+ 	JuiceConfig.latency_selection_window_ms = LatencySelectionWindowMs;
+ #if (defined(PLATFORM_PS4) && PLATFORM_PS4) || (defined(PLATFORM_PS5) && PLATFORM_PS5)
+@@ -211,4 +263,7 @@ void AccelByteJuice::CreatePeerConnection(const FString& Host, const FString &Us
+ 	JuiceConfig.local_port_range_begin = 10000;
+ 	JuiceConfig.local_port_range_end = 10100;
++#endif
++#if PLATFORM_LINUX
++	++JuiceAgentGeneration;
+ #endif
+ 	JuiceAgent = juice_create(&JuiceConfig);
+@@ -230,5 +285,21 @@ void AccelByteJuice::SetupCallback()
+ 		if(Owner != nullptr)
+ 		{
++#if PLATFORM_LINUX
++			// libjuice holds its connection lock during this callback. The state
++			// handler queries the selected pair and must run outside that lock.
++			const TWeakPtr<AccelByteJuice, ESPMode::ThreadSafe> WeakOwner = Owner->AsShared();
++			const uint64 Generation = Owner->JuiceAgentGeneration.Load();
++			AsyncTask(ENamedThreads::GameThread, [WeakOwner, agent, state, Generation]()
++			{
++				const TSharedPtr<AccelByteJuice, ESPMode::ThreadSafe> Connection = WeakOwner.Pin();
++				if (Connection.IsValid() && Connection->JuiceAgent == agent
++					&& Connection->JuiceAgentGeneration.Load() == Generation)
++				{
++					Connection->JuiceStateChanged(state);
++				}
++			});
++#else
+ 			Owner->JuiceStateChanged(state);
++#endif
+ 		}
+ 	};
+@@ -288,11 +359,15 @@ void AccelByteJuice::HandleMessage(const FAccelByteSignalingMessage &Message)
+ 		* https://tools.ietf.org/id/draft-nandakumar-rtcweb-sdp-01.html
+ 		*/
+-		const FString Sdp = Message.Data;		
++		const bool bVoiceLab = FAccelByteNetworkUtilitiesModule::IsP2PVoiceLabEnabled();
++		const FString Sdp = bVoiceLab ? FilterLabIceCandidates(Message.Data, bIsForceIceUsingRelay) : Message.Data;
+ 		if(IsPeerReady())
+ 		{
+-			DO_TASK(([this, Sdp]()
++			DO_TASK(([this, Sdp, bVoiceLab]()
+ 			{
+ 				juice_set_remote_description(JuiceAgent, TCHAR_TO_ANSI(*Sdp));
+-				UE_LOG_ABNET(Log, TEXT("Set remote description : %s"), *Sdp);
++				if (!bVoiceLab)
++				{
++					UE_LOG_ABNET(Log, TEXT("Set remote description : %s"), *Sdp);
++				}
+ 				const int Result = juice_gather_candidates(JuiceAgent);
+ 				UE_LOG_ABNET(Log, TEXT("Gather Candidate Result : %d"), Result);
+@@ -337,9 +412,14 @@ void AccelByteJuice::HandleMessage(const FAccelByteSignalingMessage &Message)
+ 		{
+ 			const FString Candidate = Message.Data;
+-			if(bIsForceIceUsingRelay && !Candidate.Contains(TEXT("typ relay")))
++			const bool bDirectLab = FAccelByteNetworkUtilitiesModule::IsDirectP2PLabEnabled();
++			if ((bDirectLab && !IsDirectIceCandidate(Candidate))
++				|| (bIsForceIceUsingRelay && !Candidate.Contains(TEXT("typ relay"))))
+ 			{
+ 				return;
+ 			}
+-			UE_LOG_ABNET(Log, TEXT("Set remote candidate : %s"), *Candidate);
++			if (!FAccelByteNetworkUtilitiesModule::IsP2PVoiceLabEnabled())
++			{
++				UE_LOG_ABNET(Log, TEXT("Set remote candidate : %s"), *Candidate);
++			}
+ 			DO_TASK(([JuiceAgent = this->JuiceAgent, Candidate]()
+ 			{
+@@ -371,5 +451,8 @@ void AccelByteJuice::SetupLocalDescription()
+ 	if(Result == JUICE_ERR_SUCCESS)
+ 	{
+-		UE_LOG_ABNET(Log, TEXT("Juice Local Description : %hs"), Buffer);
++		if (!FAccelByteNetworkUtilitiesModule::IsP2PVoiceLabEnabled())
++		{
++			UE_LOG_ABNET(Log, TEXT("Juice Local Description : %hs"), Buffer);
++		}
+ 		FAccelByteSignalingMessage Message;
+ 		Message.Type = SIGNALING_TYPE_SDP;
+@@ -391,16 +474,39 @@ void AccelByteJuice::JuiceStateChanged(juice_state_t State)
+ 	if(State == JUICE_STATE_CONNECTED)
+ 	{
++		const bool bVoiceLab = FAccelByteNetworkUtilitiesModule::IsP2PVoiceLabEnabled();
++		if (bVoiceLab)
++		{
++			char LocalCandidate[MAX_ADDRESS_LENGTH]{};
++			char RemoteCandidate[MAX_ADDRESS_LENGTH]{};
++			const int Result = juice_get_selected_candidates(JuiceAgent,
++				LocalCandidate, UE_ARRAY_COUNT(LocalCandidate), RemoteCandidate, UE_ARRAY_COUNT(RemoteCandidate));
++			const bool bRelayLab = FAccelByteNetworkUtilitiesModule::IsRelayP2PVoiceLabRequested();
++			const bool bMatchesMode = bRelayLab
++				? IsRelayIceCandidate(FString(LocalCandidate)) || IsRelayIceCandidate(FString(RemoteCandidate))
++				: IsDirectIceCandidate(FString(LocalCandidate)) && IsDirectIceCandidate(FString(RemoteCandidate));
++			if (Result != JUICE_ERR_SUCCESS || !bMatchesMode)
++			{
++				UE_LOG_ABNET(Error, TEXT("P2P voice lab: selected ICE pair did not match the requested route"));
++				OnICEDataChannelConnectionErrorDelegate.ExecuteIfBound(PeerChannel, EAccelByteP2PConnectionStatus::JuiceConnectionFailed);
++				return;
++			}
++			UE_LOG_ABNET(Log, TEXT("P2P voice lab: verified %s ICE pair"), bRelayLab ? TEXT("a TURN-relayed") : TEXT("a direct"));
++		}
++
+ 		UpdatePeerLastActivity();
+ 		StartPeerLastActivityWatcher();
+ 		bIsConnected = true;
+ #ifndef PLATFORM_SWITCH
+-		char localAddress[MAX_ADDRESS_LENGTH];
+-		char remoteAddress[MAX_ADDRESS_LENGTH];
+-		int result = juice_get_selected_addresses(JuiceAgent, localAddress, MAX_ADDRESS_LENGTH, remoteAddress, MAX_ADDRESS_LENGTH);
+-		UE_LOG_ABNET(Log, TEXT("selected address: %d; local : %hs; remote: %hs"), result, localAddress, remoteAddress);
+-		char localCandidate[MAX_ADDRESS_LENGTH];
+-		char remoteCandidate[MAX_ADDRESS_LENGTH];
+-		result = juice_get_selected_candidates(JuiceAgent, localCandidate, MAX_ADDRESS_LENGTH, remoteCandidate, MAX_ADDRESS_LENGTH);
+-		UE_LOG_ABNET(Log, TEXT("selected candidate: %d; local : %hs; remote: %hs"), result, localCandidate, remoteCandidate);
++		if (!bVoiceLab)
++		{
++			char localAddress[MAX_ADDRESS_LENGTH];
++			char remoteAddress[MAX_ADDRESS_LENGTH];
++			int result = juice_get_selected_addresses(JuiceAgent, localAddress, MAX_ADDRESS_LENGTH, remoteAddress, MAX_ADDRESS_LENGTH);
++			UE_LOG_ABNET(Log, TEXT("selected address: %d; local : %hs; remote: %hs"), result, localAddress, remoteAddress);
++			char localCandidate[MAX_ADDRESS_LENGTH];
++			char remoteCandidate[MAX_ADDRESS_LENGTH];
++			result = juice_get_selected_candidates(JuiceAgent, localCandidate, MAX_ADDRESS_LENGTH, remoteCandidate, MAX_ADDRESS_LENGTH);
++			UE_LOG_ABNET(Log, TEXT("selected candidate: %d; local : %hs; remote: %hs"), result, localCandidate, remoteCandidate);
++		}
+ #endif
+ 
+@@ -446,5 +552,7 @@ void AccelByteJuice::JuiceStateChanged(juice_state_t State)
+ 		}
+ 	}
+-	if(LastJuiceState == JUICE_STATE_CONNECTING && (State == JUICE_STATE_FAILED || State == JUICE_STATE_COMPLETED || State == JUICE_STATE_DISCONNECTED))
++	if (!FAccelByteNetworkUtilitiesModule::IsDirectP2PLabEnabled()
++		&& LastJuiceState == JUICE_STATE_CONNECTING
++		&& (State == JUICE_STATE_FAILED || State == JUICE_STATE_COMPLETED || State == JUICE_STATE_DISCONNECTED))
+ 	{
+ 		UE_LOG_ABNET(Error, TEXT("please double check your TurnServerSecret, make sure it has the correct value, config located at .ini file under [AccelByteNetworkUtilities] path"));
+@@ -455,9 +563,14 @@ void AccelByteJuice::JuiceStateChanged(juice_state_t State)
+ void AccelByteJuice::JuiceCandidate(const char* Candidate)
+ {
+-	UE_LOG_ABNET(Log, TEXT("Juice local candidate : %hs"), Candidate);
+-	FString InCandidate(Candidate);
+-	if(bIsForceIceUsingRelay && !InCandidate.Contains(TEXT("typ relay")))
++	const bool bDirectLab = FAccelByteNetworkUtilitiesModule::IsDirectP2PLabEnabled();
++	const FString InCandidate(Candidate);
++	if ((bDirectLab && !IsDirectIceCandidate(InCandidate))
++		|| (bIsForceIceUsingRelay && !InCandidate.Contains(TEXT("typ relay"))))
+ 	{
+-	    return;
++		return;
++	}
++	if (!FAccelByteNetworkUtilitiesModule::IsP2PVoiceLabEnabled())
++	{
++		UE_LOG_ABNET(Log, TEXT("Juice local candidate : %hs"), Candidate);
+ 	}
+ 	FAccelByteSignalingMessage Message;
+@@ -679,5 +792,9 @@ void AccelByteJuice::UpdatePeerLastActivity()
+ void AccelByteJuice::ScheduleReconnection(const FAccelByteModelsTurnServerCredential& TurnServerCredential, const float InNextSeconds)
+ {
+-	if (TurnServerCredential.Ip.IsEmpty() ||
++	if (FAccelByteNetworkUtilitiesModule::IsDirectP2PLabEnabled())
++	{
++		UE_LOG_ABNET(Log, TEXT("P2P voice lab: reconnecting without TURN"));
++	}
++	else if (TurnServerCredential.Ip.IsEmpty() ||
+ 		TurnServerCredential.Port <= 0 ||
+ 		TurnServerCredential.Username.IsEmpty() ||
+@@ -702,3 +819,38 @@ void AccelByteJuice::SimulateNetworkSwitching()
+ }
+ 
++#if WITH_DEV_AUTOMATION_TESTS
++IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAccelByteDirectIceCandidateTest, "AccelByte.NetworkUtilities.P2PVoiceLab.DirectCandidates",
++	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
++
++bool FAccelByteDirectIceCandidateTest::RunTest(const FString& Parameters)
++{
++	const FString Host = TEXT("candidate:1 1 UDP 2113937151 192.0.2.1 5000 typ host");
++	const FString Reflexive = TEXT("candidate:2 1 UDP 1677734911 198.51.100.1 5001 typ srflx raddr 192.0.2.1 rport 5000");
++	const FString Relay = TEXT("candidate:3 1 UDP 1677734910 203.0.113.1 5002 typ relay raddr 192.0.2.1 rport 5000");
++	const FString Unknown = TEXT("candidate:4 1 UDP 1 192.0.2.2 5003 typ unknown");
++	const FString Credentials = TEXT("a=ice-ufrag:example");
++
++	TestTrue(TEXT("Accept a direct host candidate"), IsDirectIceCandidate(Host));
++	TestTrue(TEXT("Accept a server reflexive candidate"), IsDirectIceCandidate(Reflexive));
++	TestFalse(TEXT("Reject a trickled relay candidate"), IsDirectIceCandidate(Relay));
++	TestFalse(TEXT("Reject an unknown candidate type"), IsDirectIceCandidate(Unknown));
++	TestFalse(TEXT("Reject an incomplete candidate"), IsDirectIceCandidate(TEXT("candidate:5 typ host")));
++
++	const FString Description = FString::Printf(TEXT("%s\r\na=%s\r\na=%s\r\na=%s\r\n"),
++		*Credentials, *Host, *Relay, *Unknown);
++	const FString Filtered = FilterLabIceCandidates(Description, false);
++	TestTrue(TEXT("Preserve ICE credentials and direct candidates in SDP"),
++		Filtered.Contains(Credentials) && Filtered.Contains(Host));
++	TestFalse(TEXT("Remove relay and unknown candidates from SDP"),
++		Filtered.Contains(Relay) || Filtered.Contains(Unknown));
++
++	const FString RelayedDescription = FilterLabIceCandidates(Description, true);
++	TestTrue(TEXT("Preserve ICE credentials and relay candidates in authorized relay mode"),
++		RelayedDescription.Contains(Credentials) && RelayedDescription.Contains(Relay));
++	TestFalse(TEXT("Remove direct and unknown candidates in authorized relay mode"),
++		RelayedDescription.Contains(Host) || RelayedDescription.Contains(Unknown));
++	return true;
++}
++#endif
++
+ #endif
+diff --git a/Source/AccelByteNetworkUtilities/Private/Networking/AccelByteJuice.h b/Source/AccelByteNetworkUtilities/Private/Networking/AccelByteJuice.h
+index 9f74306..eadfc68 100644
+--- a/Source/AccelByteNetworkUtilities/Private/Networking/AccelByteJuice.h
++++ b/Source/AccelByteNetworkUtilities/Private/Networking/AccelByteJuice.h
+@@ -97,4 +97,7 @@ private:
+ 	// instance of the Juice agent, will handle the ICE connection
+ 	juice_agent_t *JuiceAgent = nullptr;
++#if PLATFORM_LINUX
++	TAtomic<uint64> JuiceAgentGeneration{0};
++#endif
+ 	// config for the Juice instance
+ 	juice_config_t JuiceConfig;
+diff --git a/Source/AccelByteNetworkUtilities/Private/Networking/AccelByteNetworkManager.cpp b/Source/AccelByteNetworkUtilities/Private/Networking/AccelByteNetworkManager.cpp
+index 777a7bf..6823831 100644
+--- a/Source/AccelByteNetworkUtilities/Private/Networking/AccelByteNetworkManager.cpp
++++ b/Source/AccelByteNetworkUtilities/Private/Networking/AccelByteNetworkManager.cpp
+@@ -4,4 +4,8 @@
+ 
+ #include "AccelByteNetworkManager.h"
++#include "Core/AccelByteSettings.h"
++#include "Misc/CommandLine.h"
++#include "Misc/Parse.h"
++#include "AccelByteNetworkUtilities.h"
+ #include "HAL/UnrealMemory.h"
+ #include "Misc/Base64.h"
+@@ -42,4 +46,9 @@ AccelByteNetworkManager& AccelByteNetworkManager::Instance()
+ bool AccelByteNetworkManager::RequestConnect(const FString& PeerChannel)
+ {
++	if (FAccelByteNetworkUtilitiesModule::IsRelayP2PVoiceLabRequested() && !bRelayLabScopeMatches)
++	{
++		return false;
++	}
++
+ 	// Test hook: Check if mock handler is installed
+ 	auto MockHandler = FAccelByteNetworkUtilitiesModule::GetMockP2PHandler();
+@@ -78,4 +87,17 @@ bool AccelByteNetworkManager::RequestConnect(const FString& PeerChannel)
+ 	}
+ 
++	if (FAccelByteNetworkUtilitiesModule::IsDirectP2PLabEnabled())
++	{
++		TSharedPtr<AccelByteICEBase, ESPMode::ThreadSafe> Connection = CreateNewConnection(PeerChannel);
++		PeerIdToICEConnectionMap.Add(PeerChannel, Connection);
++		if (Connection->RequestConnect(FString(), 0, FString(), FString()))
++		{
++			return true;
++		}
++
++		PeerIdToICEConnectionMap.Remove(PeerChannel);
++		return false;
++	}
++
+ 	if (!CachedTurnServer.Ip.IsEmpty())
+ 	{
+@@ -147,4 +169,21 @@ bool AccelByteNetworkManager::RequestConnect(const FString& PeerChannel)
+ void AccelByteNetworkManager::Setup(AccelByte::FApiClientPtr InApiClientPtr)
+ {
++	FAccelByteUtilities::LoadABConfigFallback(TEXT("AccelByteNetworkUtilities"), TEXT("UseTurnManager"), bIsUseTurnManager);
++	if (FAccelByteNetworkUtilitiesModule::IsRelayP2PVoiceLabRequested())
++	{
++		FString Namespace;
++		FString BaseUrl;
++		bRelayLabScopeMatches = bIsUseTurnManager && InApiClientPtr.IsValid() && InApiClientPtr->Settings.IsValid()
++			&& FParse::Value(FCommandLine::Get(), TEXT("P2PVoiceRelayNamespace="), Namespace) && !Namespace.IsEmpty()
++			&& FParse::Value(FCommandLine::Get(), TEXT("P2PVoiceRelayBaseUrl="), BaseUrl) && !BaseUrl.IsEmpty()
++			&& InApiClientPtr->Settings->Namespace.Equals(Namespace, ESearchCase::CaseSensitive)
++			&& InApiClientPtr->Settings->BaseUrl.Equals(FAccelByteUtilities::SanitizeUrl(BaseUrl), ESearchCase::IgnoreCase);
++		if (!bRelayLabScopeMatches)
++		{
++			UE_LOG_ABNET(Error, TEXT("P2P voice relay lab: SDK environment or namespace does not match the approved scope"));
++			return;
++		}
++	}
++
+ 	ApiClientWPtr = InApiClientPtr;
+ 	Signaling.Reset();
+@@ -161,5 +200,4 @@ void AccelByteNetworkManager::Setup(AccelByte::FApiClientPtr InApiClientPtr)
+ 	FAccelByteUtilities::LoadABConfigFallback(TEXT("AccelByteNetworkUtilities"), TEXT("RequestConnectTimeout"), RequestConnectTimeout);
+ 	FAccelByteUtilities::LoadABConfigFallback(TEXT("AccelByteNetworkUtilities"), TEXT("ConnectionIdleTimeout"), ConnectionIdleTimeout);
+-	FAccelByteUtilities::LoadABConfigFallback(TEXT("AccelByteNetworkUtilities"), TEXT("UseTurnManager"), bIsUseTurnManager);
+ 	FAccelByteUtilities::LoadABConfigFallback(TEXT("AccelByteNetworkUtilities"), TEXT("bSendMetricAutomatically"), bIsSendMetricAutomatically);
+ 
+@@ -352,4 +390,9 @@ bool AccelByteNetworkManager::IsDataReadyToRead() const
+ void AccelByteNetworkManager::OnSignalingMessage(const FString& PeerId, const FString& Message)
+ {
++	if (FAccelByteNetworkUtilitiesModule::IsRelayP2PVoiceLabRequested() && !bRelayLabScopeMatches)
++	{
++		return;
++	}
++
+ 	FString Base64Decoded;
+ 	FBase64::Decode(Message, Base64Decoded);
+@@ -592,5 +635,5 @@ void AccelByteNetworkManager::OnICEConnectionLostCallback(const FString& PeerCha
+ 	const TSharedPtr<AccelByteICEBase, ESPMode::ThreadSafe> Connection = PeerIdToICEConnectionMap[PeerChannel];
+ 
+-	if (!bIsUseTurnManager)
++	if (FAccelByteNetworkUtilitiesModule::IsDirectP2PLabEnabled() || !bIsUseTurnManager)
+ 	{
+ 		Connection->ScheduleReconnection(FAccelByteModelsTurnServerCredential());
+diff --git a/Source/AccelByteNetworkUtilities/Private/Networking/AccelByteNetworkManager.h b/Source/AccelByteNetworkUtilities/Private/Networking/AccelByteNetworkManager.h
+index a84915f..630f23e 100644
+--- a/Source/AccelByteNetworkUtilities/Private/Networking/AccelByteNetworkManager.h
++++ b/Source/AccelByteNetworkUtilities/Private/Networking/AccelByteNetworkManager.h
+@@ -233,4 +233,5 @@ private:
+ 	//
+ 	bool bIsUseTurnManager = false;
++	bool bRelayLabScopeMatches = false;
+ 
+ 	/**
+diff --git a/Source/AccelByteNetworkUtilities/Public/AccelByteNetworkUtilities.h b/Source/AccelByteNetworkUtilities/Public/AccelByteNetworkUtilities.h
+index 3e4584a..3eb94df 100644
+--- a/Source/AccelByteNetworkUtilities/Public/AccelByteNetworkUtilities.h
++++ b/Source/AccelByteNetworkUtilities/Public/AccelByteNetworkUtilities.h
+@@ -39,4 +39,9 @@ public:
+ 	static FAccelByteNetworkUtilitiesModule& Get();
+ 
++	/** Opt-in Windows development mode that creates ICE agents without TURN. */
++	static bool IsDirectP2PLabEnabled();
++	static bool IsP2PVoiceLabEnabled();
++	static bool IsRelayP2PVoiceLabRequested();
++
+ 	/**
+ 	 * @brief Setup the network manager before use

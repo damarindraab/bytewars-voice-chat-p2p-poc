@@ -1,0 +1,434 @@
+diff --git a/Source/OnlineSubsystemAccelByte/OnlineSubsystemAccelByte.Build.cs b/Source/OnlineSubsystemAccelByte/OnlineSubsystemAccelByte.Build.cs
+index 780fa9a..9962a11 100644
+--- a/Source/OnlineSubsystemAccelByte/OnlineSubsystemAccelByte.Build.cs
++++ b/Source/OnlineSubsystemAccelByte/OnlineSubsystemAccelByte.Build.cs
+@@ -73,4 +73,12 @@ public class OnlineSubsystemAccelByte : ModuleRules
+ 		});
+ 
++#if UE_5_7_OR_LATER
++		if (Target.Platform == UnrealTargetPlatform.Linux && Target.Type != TargetType.Server)
++		{
++			PrivateDefinitions.Add("WITH_ACCELBYTE_LINUX_VOICE_LAB_SDL3=1");
++			PrivateDependencyModuleNames.Add("SDL3");
++		}
++#endif
++
+ #if UE_5_1_OR_LATER
+ 		PrivateDependencyModuleNames.AddRange(new string[] {
+diff --git a/Source/OnlineSubsystemAccelByte/Private/Linux/AccelByteVoiceLabLinuxCapture.cpp b/Source/OnlineSubsystemAccelByte/Private/Linux/AccelByteVoiceLabLinuxCapture.cpp
+new file mode 100644
+index 0000000..4d33e11
+--- /dev/null
++++ b/Source/OnlineSubsystemAccelByte/Private/Linux/AccelByteVoiceLabLinuxCapture.cpp
+@@ -0,0 +1,194 @@
++// Copyright (c) 2026 AccelByte Inc. All Rights Reserved.
++// This is licensed software from AccelByte Inc, for limitations
++// and restrictions contact your company contract manager.
++
++#include "AccelByteVoiceLabLinuxCapture.h"
++
++#if defined(WITH_ACCELBYTE_LINUX_VOICE_LAB_SDL3)
++#include "Interfaces/VoiceCapture.h"
++#include "VoiceModule.h"
++
++THIRD_PARTY_INCLUDES_START
++#include <SDL3/SDL.h>
++THIRD_PARTY_INCLUDES_END
++
++namespace
++{
++	class FVoiceLabLinuxCapture final : public IVoiceCapture
++	{
++	public:
++		virtual ~FVoiceLabLinuxCapture() override
++		{
++			Shutdown();
++		}
++
++		bool Init(const FString& DeviceName, int32 SampleRate, int32 NumChannels) override
++		{
++			if (!SDL_InitSubSystem(SDL_INIT_AUDIO))
++			{
++				UE_LOG(LogVoiceCapture, Warning, TEXT("P2P voice lab: SDL audio initialization failed: %s"), UTF8_TO_TCHAR(SDL_GetError()));
++				return false;
++			}
++			bAudioInitialized = true;
++
++			SDL_AudioDeviceID Device = SDL_AUDIO_DEVICE_DEFAULT_RECORDING;
++			if (!DeviceName.IsEmpty())
++			{
++				Device = 0;
++				int DeviceCount = 0;
++				SDL_AudioDeviceID* RecordingDevices = SDL_GetAudioRecordingDevices(&DeviceCount);
++				for (int Index = 0; RecordingDevices && Index < DeviceCount; ++Index)
++				{
++					const char* Name = SDL_GetAudioDeviceName(RecordingDevices[Index]);
++					if (Name && DeviceName.Equals(UTF8_TO_TCHAR(Name), ESearchCase::IgnoreCase))
++					{
++						Device = RecordingDevices[Index];
++						break;
++					}
++				}
++				SDL_free(RecordingDevices);
++				if (!Device)
++				{
++					UE_LOG(LogVoiceCapture, Warning, TEXT("P2P voice lab: SDL recording input '%s' was not found"), *DeviceName);
++					Shutdown();
++					return false;
++				}
++			}
++
++			const SDL_AudioSpec PcmFormat{SDL_AUDIO_S16, NumChannels, SampleRate};
++			// A recording stream supplies PCM. Poll it instead of providing data to a get callback.
++			Stream = SDL_OpenAudioDeviceStream(Device, &PcmFormat, nullptr, nullptr);
++			if (!Stream)
++			{
++				UE_LOG(LogVoiceCapture, Warning, TEXT("P2P voice lab: SDL recording stream failed to open: %s"), UTF8_TO_TCHAR(SDL_GetError()));
++				Shutdown();
++				return false;
++			}
++
++			BytesPerFrame = NumChannels * sizeof(int16);
++			BufferSize = SampleRate * BytesPerFrame;
++			UE_LOG(LogVoiceCapture, Display, TEXT("P2P voice lab: SDL recording stream opened (%d Hz, %d channels)"), SampleRate, NumChannels);
++			return true;
++		}
++
++		void Shutdown() override
++		{
++			if (Stream)
++			{
++				SDL_DestroyAudioStream(Stream);
++				Stream = nullptr;
++			}
++			bCapturing = false;
++			if (bAudioInitialized)
++			{
++				SDL_QuitSubSystem(SDL_INIT_AUDIO);
++				bAudioInitialized = false;
++			}
++		}
++
++		bool Start() override
++		{
++			if (!bCapturing && Stream)
++			{
++				bCapturing = SDL_ClearAudioStream(Stream) && SDL_ResumeAudioStreamDevice(Stream);
++			}
++			return bCapturing;
++		}
++
++		void Stop() override
++		{
++			if (bCapturing)
++			{
++				if (!SDL_PauseAudioStreamDevice(Stream))
++				{
++					Shutdown();
++					return;
++				}
++				SDL_ClearAudioStream(Stream);
++				bCapturing = false;
++			}
++		}
++
++		bool ChangeDevice(const FString&, int32, int32) override { return false; }
++		bool IsCapturing() override { return bCapturing; }
++
++		EVoiceCaptureState::Type GetCaptureState(uint32& AvailableBytes) const override
++		{
++			AvailableBytes = 0;
++			if (!bCapturing)
++			{
++				return EVoiceCaptureState::NotCapturing;
++			}
++
++			const int Available = SDL_GetAudioStreamAvailable(Stream);
++			if (Available < 0)
++			{
++				return EVoiceCaptureState::Error;
++			}
++
++			AvailableBytes = FMath::Min(Available, BufferSize);
++			return AvailableBytes > 0 ? EVoiceCaptureState::Ok : EVoiceCaptureState::NoData;
++		}
++
++		EVoiceCaptureState::Type GetVoiceData(uint8* Buffer, uint32 BufferBytes, uint32& WrittenBytes) override
++		{
++			uint64 UnusedSampleCounter;
++			return GetVoiceData(Buffer, BufferBytes, WrittenBytes, UnusedSampleCounter);
++		}
++
++		EVoiceCaptureState::Type GetVoiceData(uint8* Buffer, uint32 BufferBytes, uint32& WrittenBytes, uint64& FirstSample) override
++		{
++			FirstSample = SampleCounter;
++			WrittenBytes = 0;
++			uint32 AvailableBytes = 0;
++			const EVoiceCaptureState::Type State = GetCaptureState(AvailableBytes);
++			if (State != EVoiceCaptureState::Ok)
++			{
++				return State;
++			}
++
++			const uint32 FramesToRead = FMath::Min(AvailableBytes, BufferBytes) / BytesPerFrame;
++			if (FramesToRead == 0)
++			{
++				return EVoiceCaptureState::NoData;
++			}
++			const int BytesRead = SDL_GetAudioStreamData(Stream, Buffer, FramesToRead * BytesPerFrame);
++			if (BytesRead < 0)
++			{
++				return EVoiceCaptureState::Error;
++			}
++
++			WrittenBytes = BytesRead;
++			SampleCounter += WrittenBytes / BytesPerFrame;
++			return WrittenBytes > 0 ? EVoiceCaptureState::Ok : EVoiceCaptureState::NoData;
++		}
++
++		int32 GetBufferSize() const override { return BufferSize; }
++
++		void DumpState() const override
++		{
++			uint32 AvailableBytes = 0;
++			const auto State = GetCaptureState(AvailableBytes);
++			UE_LOG(LogVoiceCapture, Display, TEXT("P2P voice lab: SDL recording state %s, %u bytes available"), EVoiceCaptureState::ToString(State), AvailableBytes);
++		}
++
++	private:
++		SDL_AudioStream* Stream = nullptr;
++		int32 BytesPerFrame = 0;
++		int32 BufferSize = 0;
++		uint64 SampleCounter = 0;
++		bool bAudioInitialized = false;
++		bool bCapturing = false;
++	};
++}
++
++TSharedPtr<IVoiceCapture> CreateAccelByteVoiceLabLinuxCapture(const FString& DeviceName)
++{
++	const TSharedRef<FVoiceLabLinuxCapture> Capture = MakeShared<FVoiceLabLinuxCapture>();
++	if (!Capture->Init(DeviceName, UVOIPStatics::GetVoiceSampleRate(), UVOIPStatics::GetVoiceNumChannels()))
++	{
++		return nullptr;
++	}
++	return Capture;
++}
++#endif
+diff --git a/Source/OnlineSubsystemAccelByte/Private/Linux/AccelByteVoiceLabLinuxCapture.h b/Source/OnlineSubsystemAccelByte/Private/Linux/AccelByteVoiceLabLinuxCapture.h
+new file mode 100644
+index 0000000..1da07f1
+--- /dev/null
++++ b/Source/OnlineSubsystemAccelByte/Private/Linux/AccelByteVoiceLabLinuxCapture.h
+@@ -0,0 +1,11 @@
++// Copyright (c) 2026 AccelByte Inc. All Rights Reserved.
++// This is licensed software from AccelByte Inc, for limitations
++// and restrictions contact your company contract manager.
++
++#pragma once
++
++#include "CoreMinimal.h"
++
++class IVoiceCapture;
++
++TSharedPtr<IVoiceCapture> CreateAccelByteVoiceLabLinuxCapture(const FString& DeviceName);
+diff --git a/Source/OnlineSubsystemAccelByte/Private/OnlineVoiceInterfaceAccelByte.cpp b/Source/OnlineSubsystemAccelByte/Private/OnlineVoiceInterfaceAccelByte.cpp
+index 99032a7..f3c3a01 100644
+--- a/Source/OnlineSubsystemAccelByte/Private/OnlineVoiceInterfaceAccelByte.cpp
++++ b/Source/OnlineSubsystemAccelByte/Private/OnlineVoiceInterfaceAccelByte.cpp
+@@ -5,4 +5,11 @@
+ #include "OnlineVoiceInterfaceAccelByte.h"
+ 
++#include "AccelByteNetworkUtilities.h"
++#include "Templates/UnrealTemplate.h"
++#include "Misc/CommandLine.h"
++#include "Misc/ConfigCacheIni.h"
++#include "Misc/Parse.h"
++#include "VoiceModule.h"
++
+ #include "Engine/LocalPlayer.h"
+ #include "Engine/World.h"
+@@ -12,4 +19,8 @@
+ #include "VoiceEngineImpl.h"
+ 
++#if defined(WITH_ACCELBYTE_LINUX_VOICE_LAB_SDL3)
++#include "Linux/AccelByteVoiceLabLinuxCapture.h"
++#endif
++
+ #include "OnlineIdentityInterfaceAccelByte.h"
+ #include "OnlineSessionInterfaceV2AccelByte.h"
+@@ -17,12 +28,88 @@
+ #include "OnlineSubsystemAccelByteConfig.h"
+ 
++namespace
++{
++	class FScopedVoiceLabConfigFlag
++	{
++	public:
++		FScopedVoiceLabConfigFlag(const TCHAR* InSection, const TCHAR* InKey)
++			: Section(InSection), Key(InKey)
++		{
++			bHadValue = GConfig->GetString(Section, Key, PreviousValue, GEngineIni);
++			GConfig->SetBool(Section, Key, true, GEngineIni);
++		}
++
++		~FScopedVoiceLabConfigFlag()
++		{
++			if (bHadValue)
++			{
++				GConfig->SetString(Section, Key, *PreviousValue, GEngineIni);
++			}
++			else
++			{
++				GConfig->RemoveKey(Section, Key, GEngineIni);
++			}
++		}
++
++	private:
++		const TCHAR* Section;
++		const TCHAR* Key;
++		FString PreviousValue;
++		bool bHadValue = false;
++	};
++
++	class FP2PVoiceLabEngine final : public FVoiceEngineImpl
++	{
++	public:
++		explicit FP2PVoiceLabEngine(IOnlineSubsystem* Subsystem) : FVoiceEngineImpl(Subsystem)
++		{
++		}
++
++		bool Init(int32 MaxLocalTalkers, int32 MaxRemoteTalkers) override
++		{
++			if (!FVoiceEngineImpl::Init(MaxLocalTalkers, MaxRemoteTalkers))
++			{
++				return false;
++			}
++
++			FString DeviceName;
++			FParse::Value(FCommandLine::Get(), TEXT("P2PVoiceLabInput="), DeviceName);
++#if defined(WITH_ACCELBYTE_LINUX_VOICE_LAB_SDL3)
++			GetVoiceCapture() = CreateAccelByteVoiceLabLinuxCapture(DeviceName);
++#else
++			GetVoiceCapture() = FVoiceModule::Get().CreateVoiceCapture(DeviceName);
++#endif
++			if (!GetVoiceCapture().IsValid())
++			{
++				UE_LOG(LogTemp, Warning, TEXT("P2P voice lab: could not open capture input '%s'"), *DeviceName);
++				return false;
++			}
++
++			UE_LOG(LogTemp, Display, TEXT("P2P voice lab: capture input '%s' opened"),
++				DeviceName.IsEmpty() ? TEXT("system default") : *DeviceName);
++			return true;
++		}
++	};
++}
++
+ FOnlineVoiceAccelByte::FOnlineVoiceAccelByte(FOnlineSubsystemAccelByte* InSubsystem)
++	: FOnlineVoiceImpl(InSubsystem)
+ #if ENGINE_MAJOR_VERSION >= 5
+-	: AccelByteSubsystem(InSubsystem->AsWeak())
++	, AccelByteSubsystem(InSubsystem->AsWeak())
+ #else
+-	: AccelByteSubsystem(InSubsystem->AsShared())
++	, AccelByteSubsystem(InSubsystem->AsShared())
+ #endif
+ {}
+ 
++IVoiceEnginePtr FOnlineVoiceAccelByte::CreateVoiceEngine()
++{
++	if (FAccelByteNetworkUtilitiesModule::IsP2PVoiceLabEnabled())
++	{
++		const auto Subsystem = AccelByteSubsystem.Pin();
++		return MakeShared<FP2PVoiceLabEngine>(Subsystem.Get());
++	}
++	return FOnlineVoiceImpl::CreateVoiceEngine();
++}
++
+ bool FOnlineVoiceAccelByte::Init()
+ {
+@@ -39,5 +126,56 @@ bool FOnlineVoiceAccelByte::Init()
+ 	}
+ 
+-	return FOnlineVoiceImpl::Init();
++	if (!FAccelByteNetworkUtilitiesModule::IsP2PVoiceLabEnabled())
++	{
++		return FOnlineVoiceImpl::Init();
++	}
++
++	// Enable both layers while Unreal initializes the lab voice interface. Restore the project's config afterward.
++	const FScopedVoiceLabConfigFlag OnlineVoice(TEXT("OnlineSubsystem"), TEXT("bHasVoiceEnabled"));
++	const FScopedVoiceLabConfigFlag CaptureVoice(TEXT("Voice"), TEXT("bEnabled"));
++	bIsEnabled = FOnlineVoiceImpl::Init();
++	if (!bIsEnabled)
++	{
++		UE_LOG(LogTemp, Warning, TEXT("P2P voice lab: Unreal could not initialize legacy voice capture"));
++	}
++	return bIsEnabled;
++}
++
++bool FOnlineVoiceAccelByte::RegisterLocalTalker(uint32 LocalUserNum)
++{
++	// RegisterLocalTalker normally starts capture, even when the player hasn't pressed push-to-talk.
++	const TGuardValue<bool> RegisteringLabTalker(bRegisteringLabTalker,
++		FAccelByteNetworkUtilitiesModule::IsP2PVoiceLabEnabled());
++	return FOnlineVoiceImpl::RegisterLocalTalker(LocalUserNum);
++}
++
++void FOnlineVoiceAccelByte::StartNetworkedVoice(uint8 LocalUserNum)
++{
++	if (!bRegisteringLabTalker)
++	{
++		FOnlineVoiceImpl::StartNetworkedVoice(LocalUserNum);
++	}
++}
++
++TSharedPtr<FVoicePacket> FOnlineVoiceAccelByte::GetLocalPacket(uint32 LocalUserNum)
++{
++	TSharedPtr<FVoicePacket> Packet = FOnlineVoiceImpl::GetLocalPacket(LocalUserNum);
++	if (Packet && !bLoggedLocalLabPacket && FAccelByteNetworkUtilitiesModule::IsP2PVoiceLabEnabled())
++	{
++		bLoggedLocalLabPacket = true;
++		UE_LOG(LogTemp, Display, TEXT("P2P voice lab: first local voice packet queued for networking"));
++	}
++	return Packet;
++}
++
++TSharedPtr<FVoicePacket> FOnlineVoiceAccelByte::SerializeRemotePacket(FArchive& Ar)
++{
++	TSharedPtr<FVoicePacket> Packet = FOnlineVoiceImpl::SerializeRemotePacket(Ar);
++	if (Packet && !bLoggedRemoteLabPacket && FAccelByteNetworkUtilitiesModule::IsP2PVoiceLabEnabled())
++	{
++		bLoggedRemoteLabPacket = true;
++		UE_LOG(LogTemp, Display, TEXT("P2P voice lab: first remote voice packet received"));
++	}
++	return Packet;
+ }
+ 
+diff --git a/Source/OnlineSubsystemAccelByte/Public/OnlineVoiceInterfaceAccelByte.h b/Source/OnlineSubsystemAccelByte/Public/OnlineVoiceInterfaceAccelByte.h
+index 14894d4..c296da8 100644
+--- a/Source/OnlineSubsystemAccelByte/Public/OnlineVoiceInterfaceAccelByte.h
++++ b/Source/OnlineSubsystemAccelByte/Public/OnlineVoiceInterfaceAccelByte.h
+@@ -18,4 +18,8 @@ PACKAGE_SCOPE:
+ public:
+ 	virtual bool Init() override;
++	virtual bool RegisterLocalTalker(uint32 LocalUserNum) override;
++	virtual void StartNetworkedVoice(uint8 LocalUserNum) override;
++	virtual TSharedPtr<FVoicePacket> GetLocalPacket(uint32 LocalUserNum) override;
++	virtual TSharedPtr<FVoicePacket> SerializeRemotePacket(FArchive& Ar) override;
+ 	/**
+ 	 * Registers array of  the unique player ids as a talker
+@@ -53,4 +57,5 @@ public:
+ 
+ protected:
++	virtual IVoiceEnginePtr CreateVoiceEngine() override;
+ 	FOnlineSubsystemAccelByteWPtr AccelByteSubsystem = nullptr;
+ 
+@@ -60,3 +65,6 @@ private:
+ 	bool bInitialized = false;
+ 	bool bIsEnabled = false;
++	bool bRegisteringLabTalker = false;
++	bool bLoggedLocalLabPacket = false;
++	bool bLoggedRemoteLabPacket = false;
+ };

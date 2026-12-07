@@ -1,0 +1,434 @@
+diff --git a/Source/AccelByteWars/Core/Player/AccelByteWarsPlayerController.cpp b/Source/AccelByteWars/Core/Player/AccelByteWarsPlayerController.cpp
+index 958581bf..9fc35d20 100644
+--- a/Source/AccelByteWars/Core/Player/AccelByteWarsPlayerController.cpp
++++ b/Source/AccelByteWars/Core/Player/AccelByteWarsPlayerController.cpp
+@@ -5,5 +5,20 @@
+ #include "Core/Player/AccelByteWarsPlayerController.h"
+ 
++#include "AccelByteNetworkUtilities.h"
+ #include "AccelByteWarsPlayerState.h"
++#include "Engine/GameViewportClient.h"
++#include "Engine/NetConnection.h"
++#include "Engine/NetDriver.h"
++#include "Misc/CommandLine.h"
++#include "Misc/Parse.h"
++#include "Framework/Application/IInputProcessor.h"
++#include "Framework/Application/SlateApplication.h"
++#include "Engine/LocalPlayer.h"
++#include "InputCoreTypes.h"
++#include "Interfaces/OnlineSessionInterface.h"
++#include "Interfaces/VoiceInterface.h"
++#include "OnlineSessionInterfaceV2AccelByte.h"
++#include "OnlineSubsystem.h"
++#include "OnlineSubsystemUtils.h"
+ #include "Core/GameModes/AccelByteWarsInGameGameMode.h"
+ #include "Core/GameStates/AccelByteWarsMainMenuGameState.h"
+@@ -12,4 +27,218 @@
+ #include "Core/Utilities/AccelByteWarsUtilityLog.h"
+ 
++namespace
++{
++	class FP2PVoiceLabInput final : public IInputProcessor
++	{
++	public:
++		FP2PVoiceLabInput(const TSharedRef<SWindow>& InGameWindow, TDelegate<bool()> InOnPress, FSimpleDelegate InOnRelease)
++			: GameWindow(InGameWindow), OnPress(MoveTemp(InOnPress)), OnRelease(MoveTemp(InOnRelease))
++		{
++		}
++
++		void Tick(const float, FSlateApplication& SlateApp, TSharedRef<ICursor>) override
++		{
++			if (bHeld && !HasGameFocus(SlateApp))
++			{
++				Release();
++			}
++		}
++
++		bool HandleKeyDownEvent(FSlateApplication& SlateApp, const FKeyEvent& Event) override
++		{
++			if (Event.GetKey() != EKeys::V || !HasGameFocus(SlateApp))
++			{
++				return false;
++			}
++
++			if (!Event.IsRepeat())
++			{
++				bHeld = OnPress.IsBound() && OnPress.Execute();
++			}
++			return bHeld;
++		}
++
++		bool HandleKeyUpEvent(FSlateApplication&, const FKeyEvent& Event) override
++		{
++			if (Event.GetKey() != EKeys::V || !bHeld)
++			{
++				return false;
++			}
++
++			Release();
++			return true;
++		}
++
++	private:
++		bool HasGameFocus(const FSlateApplication& SlateApp) const
++		{
++			const TSharedPtr<SWindow> Window = GameWindow.Pin();
++			return Window.IsValid() && SlateApp.GetActiveTopLevelWindow() == Window;
++		}
++
++		void Release()
++		{
++			bHeld = false;
++			OnRelease.ExecuteIfBound();
++		}
++
++		TWeakPtr<SWindow> GameWindow;
++		TDelegate<bool()> OnPress;
++		FSimpleDelegate OnRelease;
++		bool bHeld = false;
++	};
++}
++
++void AAccelByteWarsPlayerController::BeginPlay()
++{
++	Super::BeginPlay();
++
++	if (!GetLocalPlayer() || !FAccelByteNetworkUtilitiesModule::IsP2PVoiceLabEnabled() || !FSlateApplication::IsInitialized())
++	{
++		return;
++	}
++	bP2PVoiceLabOpenMic = FAccelByteNetworkUtilitiesModule::IsRelayP2PVoiceLabRequested()
++		&& FParse::Param(FCommandLine::Get(), TEXT("P2PVoiceLabOpenMic"));
++	if (bP2PVoiceLabOpenMic)
++	{
++		UE_LOG(LogPlayerController, Display, TEXT("P2P voice lab: open microphone is waiting for the guest connection"));
++		return;
++	}
++
++	UGameViewportClient* Viewport = GetWorld()->GetGameViewport();
++	const TSharedPtr<SWindow> Window = Viewport ? Viewport->GetWindow() : nullptr;
++	if (!Window.IsValid())
++	{
++		return;
++	}
++
++	// CommonUI's menu input mode handles keys before the player input component.
++	P2PVoiceLabInput = MakeShared<FP2PVoiceLabInput>(
++		Window.ToSharedRef(),
++		TDelegate<bool()>::CreateUObject(this, &ThisClass::StartP2PVoiceLabTalking),
++		FSimpleDelegate::CreateUObject(this, &ThisClass::StopP2PVoiceLabTalking));
++	FSlateApplication::Get().RegisterInputPreProcessor(P2PVoiceLabInput, 0);
++
++	if (const IOnlineSubsystem* Subsystem = Online::GetSubsystem(GetWorld(), ACCELBYTE_SUBSYSTEM))
++	{
++		Subsystem->GetVoiceInterface();
++	}
++}
++
++void AAccelByteWarsPlayerController::PlayerTick(float DeltaTime)
++{
++	Super::PlayerTick(DeltaTime);
++
++	if (!bP2PVoiceLabOpenMic || GetNetMode() != NM_ListenServer)
++	{
++		return;
++	}
++
++	const UNetDriver* NetDriver = GetWorld()->GetNetDriver();
++	const bool bGuestConnected = NetDriver && NetDriver->ClientConnections.ContainsByPredicate(
++		[](const UNetConnection* Connection)
++		{
++			return Connection && Connection->GetConnectionState() == USOCK_Open && Connection->PlayerController;
++		});
++	if (!bGuestConnected)
++	{
++		bP2PVoiceLabOpenMicAttempted = false;
++		StopP2PVoiceLabTalking();
++	}
++	else if (!bP2PVoiceLabOpenMicAttempted)
++	{
++		bP2PVoiceLabOpenMicAttempted = true;
++		StartP2PVoiceLabTalking();
++	}
++}
++
++bool AAccelByteWarsPlayerController::StartP2PVoiceLabTalking()
++{
++	const ULocalPlayer* LocalPlayer = GetLocalPlayer();
++	const ENetMode NetMode = GetNetMode();
++	if (bP2PVoiceLabTalking)
++	{
++		return true;
++	}
++	if (!LocalPlayer || (NetMode != NM_Client && NetMode != NM_ListenServer))
++	{
++		return false;
++	}
++
++	const IOnlineSubsystem* Subsystem = Online::GetSubsystem(GetWorld(), ACCELBYTE_SUBSYSTEM);
++	const IOnlineSessionPtr Sessions = Subsystem ? Subsystem->GetSessionInterface() : nullptr;
++	const FNamedOnlineSession* Session = Sessions ? Sessions->GetNamedSession(NAME_GameSession) : nullptr;
++	const auto SessionInfo = Session ? StaticCastSharedPtr<FOnlineSessionInfoAccelByteV2>(Session->SessionInfo) : nullptr;
++	if (!SessionInfo || SessionInfo->GetServerType() != EAccelByteV2SessionConfigurationServerType::P2P)
++	{
++		return false;
++	}
++
++	const IOnlineVoicePtr Voice = Subsystem->GetVoiceInterface();
++	if (!Voice || !Voice->RegisterLocalTalker(LocalPlayer->GetControllerId()))
++	{
++		UE_LOG(LogPlayerController, Warning, TEXT("P2P voice lab: the local voice interface or microphone is unavailable"));
++		return false;
++	}
++
++	bP2PVoiceLabTalking = true;
++	StartTalking();
++	UE_LOG(LogPlayerController, Display, TEXT("P2P voice lab: %s started"),
++		bP2PVoiceLabOpenMic ? TEXT("open microphone") : TEXT("push-to-talk"));
++	return true;
++}
++
++void AAccelByteWarsPlayerController::StopP2PVoiceLabTalking()
++{
++	if (bP2PVoiceLabTalking)
++	{
++		bP2PVoiceLabTalking = false;
++		StopTalking();
++		UE_LOG(LogPlayerController, Display, TEXT("P2P voice lab: %s stopped"),
++			bP2PVoiceLabOpenMic ? TEXT("open microphone") : TEXT("push-to-talk"));
++	}
++}
++
++void AAccelByteWarsPlayerController::ClientEnableNetworkVoice_Implementation(bool bEnable)
++{
++	if (bEnable && FAccelByteNetworkUtilitiesModule::IsP2PVoiceLabEnabled())
++	{
++		return;
++	}
++
++	if (!bEnable)
++	{
++		bP2PVoiceLabTalking = false;
++	}
++
++	Super::ClientEnableNetworkVoice_Implementation(bEnable);
++}
++
++void AAccelByteWarsPlayerController::FlushPressedKeys()
++{
++	if (!bP2PVoiceLabOpenMic)
++	{
++		StopP2PVoiceLabTalking();
++	}
++	Super::FlushPressedKeys();
++}
++
++void AAccelByteWarsPlayerController::PreClientTravel(const FString& PendingURL, ETravelType TravelType, bool bIsSeamlessTravel)
++{
++	StopP2PVoiceLabTalking();
++	Super::PreClientTravel(PendingURL, TravelType, bIsSeamlessTravel);
++}
++
++void AAccelByteWarsPlayerController::EndPlay(const EEndPlayReason::Type EndPlayReason)
++{
++	StopP2PVoiceLabTalking();
++	if (P2PVoiceLabInput.IsValid() && FSlateApplication::IsInitialized())
++	{
++		FSlateApplication::Get().UnregisterInputPreProcessor(P2PVoiceLabInput);
++	}
++	P2PVoiceLabInput.Reset();
++	Super::EndPlay(EndPlayReason);
++}
++
+ void AAccelByteWarsPlayerController::OnPossess(APawn* InPawn)
+ {
+diff --git a/Source/AccelByteWars/Core/Player/AccelByteWarsPlayerController.h b/Source/AccelByteWars/Core/Player/AccelByteWarsPlayerController.h
+index 42920c3b..ac6170ce 100644
+--- a/Source/AccelByteWars/Core/Player/AccelByteWarsPlayerController.h
++++ b/Source/AccelByteWars/Core/Player/AccelByteWarsPlayerController.h
+@@ -12,4 +12,6 @@
+ #include "AccelByteWarsPlayerController.generated.h"
+ 
++class IInputProcessor;
++
+ UCLASS()
+ class ACCELBYTEWARS_API AAccelByteWarsPlayerController : public APlayerController
+@@ -45,5 +47,22 @@ public:
+ 	void OnRepNotify_ShipDesign();
+ 
++protected:
++	virtual void BeginPlay() override;
++	virtual void PlayerTick(float DeltaTime) override;
++	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
++	virtual void ClientEnableNetworkVoice_Implementation(bool bEnable) override;
++	virtual void PreClientTravel(const FString& PendingURL, ETravelType TravelType, bool bIsSeamlessTravel) override;
++
++public:
++	virtual void FlushPressedKeys() override;
++
+ private:
++	bool StartP2PVoiceLabTalking();
++	void StopP2PVoiceLabTalking();
++	bool bP2PVoiceLabTalking = false;
++	bool bP2PVoiceLabOpenMic = false;
++	bool bP2PVoiceLabOpenMicAttempted = false;
++	TSharedPtr<IInputProcessor> P2PVoiceLabInput;
++
+ 	bool bDelayedClientTravelStarted = false;
+ 
+diff --git a/Source/AccelByteWars/Core/UI/MainMenu/HelpOptions/Options/OptionsWidget.cpp b/Source/AccelByteWars/Core/UI/MainMenu/HelpOptions/Options/OptionsWidget.cpp
+index 75d5ebf7..a09a5612 100644
+--- a/Source/AccelByteWars/Core/UI/MainMenu/HelpOptions/Options/OptionsWidget.cpp
++++ b/Source/AccelByteWars/Core/UI/MainMenu/HelpOptions/Options/OptionsWidget.cpp
+@@ -81,9 +81,8 @@ void UOptionsWidget::FinalizeOptions()
+ 	W_OptionFTUEAlwaysOnToggler->OnToggleValueChangedDelegate.RemoveAll(GameInstance);
+ 
+-	const ULocalPlayer* LocalPlayer = GetOwningPlayer()->GetLocalPlayer();
+-	ensure(LocalPlayer != nullptr);
+-	const int32 LocalUserNum = LocalPlayer->GetControllerId();
+-
+-	GameInstance->SaveGameSettings(LocalUserNum);
++	if (const ULocalPlayer* LocalPlayer = GetOwningLocalPlayer())
++	{
++		GameInstance->SaveGameSettings(LocalPlayer->GetControllerId());
++	}
+ }
+ 
+diff --git a/Source/AccelByteWars/TutorialModules/Access/AuthEssentials/UI/LoginWidget.cpp b/Source/AccelByteWars/TutorialModules/Access/AuthEssentials/UI/LoginWidget.cpp
+index 8112ed83..f6876707 100644
+--- a/Source/AccelByteWars/TutorialModules/Access/AuthEssentials/UI/LoginWidget.cpp
++++ b/Source/AccelByteWars/TutorialModules/Access/AuthEssentials/UI/LoginWidget.cpp
+@@ -4,4 +4,14 @@
+ 
+ #include "LoginWidget.h"
++#include "AccelByteNetworkUtilities.h"
++#include "Containers/Ticker.h"
++#include "Engine/LocalPlayer.h"
++#include "Interfaces/OnlineIdentityInterface.h"
++#include "Misc/FileHelper.h"
++#include "OnlineSubsystem.h"
++#include "OnlineSubsystemUtils.h"
++#include "Play/OnlineSessionUtils/AccelByteWarsOnlineSessionBase.h"
++#include "Misc/CommandLine.h"
++#include "Misc/Parse.h"
+ #include "Core/System/AccelByteWarsGameInstance.h"
+ #include "Core/UI/Components/Prompt/PromptSubsystem.h"
+@@ -16,4 +26,100 @@
+ #define LOCTEXT_NAMESPACE "AccelByteWars"
+ 
++namespace
++{
++	// The two Development clients use a fresh local rendezvous file so the guest joins only this test match.
++	void StartP2PVoiceLabMatch(APlayerController* Player)
++	{
++		if (!Player || !FAccelByteNetworkUtilitiesModule::IsRelayP2PVoiceLabRequested())
++		{
++			return;
++		}
++
++		FString Role;
++		FString Rendezvous;
++		if (!FParse::Value(FCommandLine::Get(), TEXT("P2PVoiceLabRole="), Role)
++			|| (Role != TEXT("Host") && Role != TEXT("Guest"))
++			|| !FParse::Value(FCommandLine::Get(), TEXT("P2PVoiceLabRendezvous="), Rendezvous) || Rendezvous.IsEmpty())
++		{
++			return;
++		}
++
++		UGameInstance* Game = Player->GetGameInstance();
++		const ULocalPlayer* LocalPlayer = Player->GetLocalPlayer();
++		if (!Game || !LocalPlayer)
++		{
++			return;
++		}
++		const int32 LocalUserNum = LocalPlayer->GetControllerId();
++		const bool bHost = Role == TEXT("Host");
++		const TWeakObjectPtr<UGameInstance> WeakGame(Game);
++		FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda(
++			[WeakGame, bHost, Rendezvous, LocalUserNum, bCreateRequested = false, Retries = 90](float) mutable
++			{
++				UGameInstance* Instance = WeakGame.Get();
++				if (!Instance)
++				{
++					return false;
++				}
++				if (--Retries == 0)
++				{
++					UE_LOG(LogTemp, Warning, TEXT("P2P voice lab: timed out waiting for the test session"));
++					return false;
++				}
++
++				auto* OnlineSession = Cast<UAccelByteWarsOnlineSessionBase>(Instance->GetOnlineSession());
++				if (!OnlineSession)
++				{
++					return true;
++				}
++				const FName SessionName = OnlineSession->GetPredefinedSessionNameFromType(EAccelByteV2SessionType::GameSession);
++				if (bHost)
++				{
++					if (!bCreateRequested)
++					{
++						bCreateRequested = true;
++						OnlineSession->CreateMatchSession(LocalUserNum, EGameModeNetworkType::P2P, EGameModeType::FFA, EGameStyle::Zen);
++					}
++					const FNamedOnlineSession* Session = OnlineSession->GetSession(SessionName);
++					if (Instance->GetWorld() && Instance->GetWorld()->GetNetMode() == NM_ListenServer && Session && Session->SessionInfo.IsValid())
++					{
++						return !FFileHelper::SaveStringToFile(Session->SessionInfo->GetSessionId().ToString(), *Rendezvous);
++					}
++					return true;
++				}
++
++				FString HostSessionId;
++				if (!FFileHelper::LoadFileToString(HostSessionId, *Rendezvous) || HostSessionId.TrimStartAndEnd().IsEmpty())
++				{
++					return true;
++				}
++				const IOnlineSubsystem* Subsystem = Online::GetSubsystem(Instance->GetWorld(), ACCELBYTE_SUBSYSTEM);
++				const IOnlineSessionPtr Sessions = Subsystem ? Subsystem->GetSessionInterface() : nullptr;
++				const IOnlineIdentityPtr Identity = Subsystem ? Subsystem->GetIdentityInterface() : nullptr;
++				const FUniqueNetIdPtr User = Identity ? Identity->GetUniquePlayerId(LocalUserNum) : nullptr;
++				const FUniqueNetIdPtr SessionId = Sessions ? Sessions->CreateSessionIdFromString(HostSessionId.TrimStartAndEnd()) : nullptr;
++				if (!User.IsValid() || !SessionId.IsValid())
++				{
++					return true;
++				}
++
++				return !Sessions->FindSessionById(*User, *SessionId, *User, FOnSingleSessionResultCompleteDelegate::CreateLambda(
++					[WeakGame, LocalUserNum, SessionName](int32, bool bFound, const FOnlineSessionSearchResult& Result)
++					{
++						UGameInstance* GameInstance = WeakGame.Get();
++						if (auto* Session = GameInstance ? Cast<UAccelByteWarsOnlineSessionBase>(GameInstance->GetOnlineSession()) : nullptr;
++							bFound && Session && Result.IsValid())
++						{
++							Session->JoinSession(LocalUserNum, SessionName, Result);
++						}
++						else
++						{
++							UE_LOG(LogTemp, Warning, TEXT("P2P voice lab: the guest could not find the test match"));
++						}
++					}));
++			}), 1.0f);
++	}
++}
++
+ // @@@SNIPSTART LoginWidget.cpp-NativeConstruct
+ // @@@MULTISNIP PutItAllTogether {"highlightedLines": "{8-9}"}
+@@ -44,4 +150,11 @@ void ULoginWidget::NativeOnActivated()
+ 	Btn_QuitGame->OnClicked().AddUObject(this, &ThisClass::OnQuitGameButtonClicked);
+ 
++	if (FAccelByteNetworkUtilitiesModule::IsP2PVoiceLabEnabled()
++		&& FParse::Param(FCommandLine::Get(), TEXT("P2PVoiceAutoDeviceLogin")))
++	{
++		OnLoginWithDeviceIdButtonClicked();
++		return;
++	}
++
+ 	AutoLoginCmd();
+ }
+@@ -144,4 +257,5 @@ void ULoginWidget::OnLoginComplete(bool bWasSuccessful, const FString& ErrorMess
+ 		// When login success, open Main Menu widget.
+ 		OpenMainMenu();
++		StartP2PVoiceLabMatch(GetOwningPlayer());
+ 	}
+ 	else 
